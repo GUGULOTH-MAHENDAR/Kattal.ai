@@ -1,0 +1,981 @@
+import 'server-only';
+// import { createRetrievalChain } from "langchain/chains/retrieval";
+// import { createStuffDocumentsChain } from "langchain/chains/combine_documents";
+// import { createHistoryAwareRetriever } from "langchain/chains/history_aware_retriever";
+// import { ChatPromptTemplate, MessagesPlaceholder } from "@langchain/core/prompts";
+// import { HumanMessage, AIMessage } from "@langchain/core/messages";
+// import { streamingModel, nonStreamingModel } from "./llm";
+// import { QA_TEMPLATE } from "./prompt-templates";
+// Enhanced LangChain integration for Malayalam system with chat history context
+// Features: Reference resolution, follow-up detection, context-aware caching
+
+import { getPinecone } from "./pinecone-client";
+import {
+    // isEnvironmentalQuery,
+    // executeEnvironmentalDataTool,
+    // extractParametersFromQuery,
+    // type EnvironmentalToolResult
+} from "./ai-tools";
+import { getCachedQuery, setCachedQuery, logCachePerformance } from "./query-cache";
+import { env } from "./env";
+
+// Chat history utility functions
+function extractRecentContext(chatHistory: string, maxLines: number = 4): string {
+    if (!chatHistory) return '';
+    const lines = chatHistory.split('\n').filter(line => line.trim());
+    return lines.slice(-maxLines).join('\n');
+}
+
+function hasConversationalReferences(query: string): boolean {
+    const referenceWords = ['അത്', 'ഇത്', 'അവിടെ', 'ഇവിടെ', 'അവർ', 'അവൻ', 'അവൾ', 'it', 'that', 'there', 'they', 'he', 'she', 'more', 'കൂടുതൽ', 'വീണ്ടും', 'again'];
+    return referenceWords.some(ref => query.toLowerCase().includes(ref.toLowerCase()));
+}
+
+// Simplified interfaces for streamlined system
+interface ValidationResult {
+    overallScore: number;
+    factualAccuracy: number;
+    completeness: number;
+    coherence: number;
+    sourceReliability: number;
+    responseQuality: number;
+    issues: Array<{
+        type: 'factual_error' | 'missing_info' | 'coherence_issue' | 'source_problem' | 'tone_issue';
+        severity: 'low' | 'medium' | 'high';
+        description: string;
+        suggestion: string;
+        affectedSection?: string;
+    }>;
+    improvements: string[];
+    confidence: number;
+}
+
+// Mock query analysis for simplified system
+interface QueryAnalysis {
+    queryType: string;
+    complexity: number;
+    keyEntities: string[];
+    requiresCrossReference: boolean;
+    dataTypesNeeded: string[];
+    reasoningSteps: string[];
+    suggestedK: number;
+}
+
+// Simplified query analyzer
+class SimpleQueryAnalyzer {
+    private extractEntitiesFromHistory(chatHistory: string): string[] {
+        const entities = [];
+        const historyLower = chatHistory.toLowerCase();
+
+        // Extract previously mentioned entities
+        if (historyLower.includes('കാട്ടക്കട') || historyLower.includes('kattakada')) entities.push('Kattakada');
+        if (historyLower.includes('മലയിൻകീഴ്') || historyLower.includes('malayinkeezhu')) entities.push('Malayinkeezhu');
+        if (historyLower.includes('മാറനല്ലൂർ') || historyLower.includes('maranalloor')) entities.push('Maranalloor');
+        if (historyLower.includes('പള്ളിച്ചൽ') || historyLower.includes('pallichal')) entities.push('Pallichal');
+        if (historyLower.includes('വിളപ്പിൽ') || historyLower.includes('vilappil')) entities.push('Vilappil');
+        if (historyLower.includes('വിളവൂർക്കൽ') || historyLower.includes('vilavoorkal')) entities.push('Vilavoorkal');
+        if (historyLower.includes('കപ്പ') || historyLower.includes('tapioca')) entities.push('Tapioca');
+        if (historyLower.includes('കൃഷി') || historyLower.includes('cultivation')) entities.push('Agriculture');
+        if (historyLower.includes('തിരുവനന്തപുരം') || historyLower.includes('thiruvananthapuram')) entities.push('Thiruvananthapuram');
+        if (historyLower.includes('ആശുപത്രി') || historyLower.includes('hospital')) entities.push('Hospital');
+        if (historyLower.includes('എം.എൽ.എ') || historyLower.includes('mla')) entities.push('MLA');
+
+        return entities;
+    }
+
+    private resolveReferences(query: string, chatHistory?: string): string {
+        if (!chatHistory) return query;
+
+        const referenceWords = ['അത്', 'ഇത്', 'അവിടെ', 'ഇവിടെ', 'അവർ', 'അവൻ', 'അവൾ', 'it', 'that', 'there', 'they', 'he', 'she'];
+        const queryLower = query.toLowerCase();
+
+        // Check if query contains references
+        const hasReferences = referenceWords.some(ref => queryLower.includes(ref));
+
+        if (hasReferences) {
+            // Extract last mentioned entities from chat history for context
+            const historyEntities = this.extractEntitiesFromHistory(chatHistory);
+
+            // Create enriched query with context
+            const contextualQuery = `${query} [Previous context: ${historyEntities.join(', ')}]`;
+            return contextualQuery;
+        }
+
+        return query;
+    }
+
+    async expandQuery(query: string, chatHistory?: string): Promise<string> {
+        // Skip expansion for very short queries without history
+        if (query.split(' ').length < 3 && !chatHistory) return query;
+
+        try {
+            const { nonStreamingModel } = await import('./llm');
+
+            const systemPrompt = `You are an expert query optimizer for a RAG (Retrieval Augmented Generation) system specializing in Kerala Legislative Assembly data.
+            
+Your task is to REWRITE and EXPAND the user's query to improve valid document retrieval.
+1. Resolve any pronouns (it, he, she, they, etc.) using the Chat History.
+2. Add relevant context keywords (e.g., "Kattakada constituency", "MLA I.B. Sateesh", "Kerala", "Official Report") if implied.
+3. If the query is in Malayalam, keep it in Malayalam but add English keywords in parentheses if helpful for search.
+4. If the query is in English, keep it in English.
+5. DO NOT answer the question. ONLY output the optimized query string.
+
+Chat History:
+${chatHistory || 'None'}
+
+User Query: ${query}
+
+Optimized Search Query:`;
+
+            // Add timeout of 5 seconds to ensure quick response
+            const responsePromise = nonStreamingModel.invoke(systemPrompt);
+            const timeoutPromise = new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('Expansion timeout after 5000ms')), 5000)
+            );
+
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const response = await Promise.race([responsePromise, timeoutPromise]) as any;
+            const expanded = response.content.trim();
+
+            // Safety check: if expansion is too long or completely different, revert to original
+            if (expanded.length > query.length * 5 && query.length > 10) {
+                return query;
+            }
+
+            return expanded;
+        } catch (e) {
+            console.warn('⚠️ Query expansion skipped:', e instanceof Error ? e.message : String(e));
+            return query;
+        }
+    }
+
+    async classifyQuery(query: string, chatHistory?: string): Promise<QueryAnalysis> {
+        // Resolve references using chat history
+        const resolvedQuery = this.resolveReferences(query, chatHistory);
+        const lowerQuery = resolvedQuery.toLowerCase();
+
+        // Enhanced classification for better document retrieval
+        let queryType = 'FACTUAL';
+        let complexity = 2; // Start with higher baseline for better retrieval
+
+        // Enhanced Malayalam query analysis
+        const malayalamQuestionWords = ['എന്ത്', 'എങ്ങനെ', 'എവിടെ', 'എപ്പോൾ', 'ആര്', 'എന്തുകൊണ്ട്', 'ചെയ്യാമോ', 'ഉണ്ടോ'];
+        const analyticalWords = ['how', 'why', 'explain', 'എങ്ങനെ', 'എന്തുകൊണ്ട്', 'വിശദീകരിക്കുക'];
+        const complexWords = ['compare', 'analyze', 'relationship', 'തുലനം', 'വിശകലനം', 'ബന്ധം'];
+        const followUpWords = ['more', 'കൂടുതൽ', 'വീണ്ടും', 'again', 'also', 'കൂടെ', 'additionally', 'further'];
+
+        // Political/administrative query detection
+        const politicalWords = ['mla', 'എം.എൽ.എ', 'എം.എല്.എ', 'minister', 'മന്ത്രി', 'മുഖ്യമന്ത്രി', 'ആര്', 'aaranu', 'who is', 'representative', 'പ്രതിനിധി'];
+
+        // Extract entities from both current query and chat history
+        const entities: string[] = [];
+        if (lowerQuery.includes('കാട്ടക്കട') || lowerQuery.includes('kattakada') || lowerQuery.includes('kaattaka')) entities.push('Kattakada');
+        if (lowerQuery.includes('മലയിൻകീഴ്') || lowerQuery.includes('malayinkeezhu')) entities.push('Malayinkeezhu');
+        if (lowerQuery.includes('മാറനല്ലൂർ') || lowerQuery.includes('maranalloor')) entities.push('Maranalloor');
+        if (lowerQuery.includes('പള്ളിച്ചൽ') || lowerQuery.includes('pallichal')) entities.push('Pallichal');
+        if (lowerQuery.includes('വിളപ്പിൽ') || lowerQuery.includes('vilappil')) entities.push('Vilappil');
+        if (lowerQuery.includes('വിളവൂർക്കൽ') || lowerQuery.includes('vilavoorkal')) entities.push('Vilavoorkal');
+        if (lowerQuery.includes('കപ്പ') || lowerQuery.includes('tapioca')) entities.push('Tapioca');
+        if (lowerQuery.includes('കൃഷി') || lowerQuery.includes('cultivation')) entities.push('Agriculture');
+        if (lowerQuery.includes('തിരുവനന്തപുരം') || lowerQuery.includes('thiruvananthapuram')) entities.push('Thiruvananthapuram');
+        if (lowerQuery.includes('ആശുപത്രി') || lowerQuery.includes('hospital')) entities.push('Hospital');
+        if (lowerQuery.includes('എം.എൽ.എ') || lowerQuery.includes('mla')) entities.push('MLA');
+
+        // Add entities from chat history for context continuity
+        if (chatHistory) {
+            const historyEntities = this.extractEntitiesFromHistory(chatHistory);
+            entities.push(...historyEntities.filter(e => !entities.includes(e)));
+        }
+
+        // Detect follow-up queries
+        const isFollowUp = Boolean(followUpWords.some(word => lowerQuery.includes(word)) ||
+            (chatHistory && chatHistory.length > 100)); // Has substantial history
+
+        if (isFollowUp) {
+            queryType = 'FOLLOW_UP';
+            complexity = Math.max(complexity, 3); // Follow-ups need more context
+        }
+
+        // Statistical/Quantitative queries need precise retrieval
+        const statisticalWords = ['amount', 'count', 'number', 'area', 'land', 'hectare', 'population', 'density', 'literacy', 'rate', 'percentage', 'statistics', 'data', 'വിസ്തൃതി', 'ഭൂവിസ്തൃതി', 'ജനസംഖ്യ', 'എണ്ണം', 'ആകെ', 'ഹെക്ടർ', 'how much', 'how many', 'total'];
+        if (statisticalWords.some(word => lowerQuery.includes(word))) {
+            queryType = 'STATISTICAL';
+            complexity = 4; // High complexity to ensure we find the exact numbers
+        } else if (politicalWords.some(word => lowerQuery.includes(word))) {
+            queryType = 'POLITICAL_ADMINISTRATIVE';
+            complexity = 4; // High complexity to get more documents for accurate facts
+        } else if (lowerQuery.includes('compare') || lowerQuery.includes('difference') || lowerQuery.includes('തുലനം')) {
+            queryType = 'COMPARATIVE';
+            complexity = 3;
+        } else if (analyticalWords.some(word => lowerQuery.includes(word))) {
+            queryType = 'INFERENTIAL';
+            complexity = 4;
+        } else if (complexWords.some(word => lowerQuery.includes(word))) {
+            queryType = 'ANALYTICAL';
+            complexity = 4;
+        }
+
+        // Agricultural queries need more context
+        if (lowerQuery.includes('കൃഷി') || lowerQuery.includes('cultivation') || lowerQuery.includes('farming')) {
+            complexity = Math.max(complexity, 3);
+        }
+
+        return {
+            queryType,
+            complexity,
+            keyEntities: entities,
+            requiresCrossReference: complexity > 2 || isFollowUp,
+            dataTypesNeeded: ['text'],
+            reasoningSteps: isFollowUp ? ['Reference resolution from chat history'] : [],
+            suggestedK: Math.max(6, Math.min(12, complexity * 3)) // Minimum 6, maximum 12 documents
+        };
+    }
+}
+
+// Enhanced performance optimizer with chat history awareness
+class SimplePerformanceOptimizer {
+    private chatHistoryCache = new Map<string, { timestamp: number; entities: string[] }>();
+
+    async optimizeQuery(query: string, analysis: QueryAnalysis, chatHistory?: string) {
+        // Cache chat history entities for faster subsequent queries
+        if (chatHistory) {
+            const historyHash = this.hashString(chatHistory);
+            const cached = this.chatHistoryCache.get(historyHash);
+
+            if (!cached || Date.now() - cached.timestamp > 300000) { // 5 minute cache
+                const entities = this.extractEntitiesFromHistory(chatHistory);
+                this.chatHistoryCache.set(historyHash, {
+                    timestamp: Date.now(),
+                    entities
+                });
+            }
+        }
+
+        // Optimize based on query type and history
+        const shouldCache = analysis.queryType === 'FACTUAL' && !analysis.requiresCrossReference;
+        const estimatedTime = analysis.complexity * 1000;
+
+        return {
+            shouldCache,
+            estimatedTime,
+            useHistoryContext: !!chatHistory && analysis.queryType === 'FOLLOW_UP'
+        };
+    }
+
+    private hashString(str: string): string {
+        let hash = 0;
+        for (let i = 0; i < str.length; i++) {
+            const char = str.charCodeAt(i);
+            hash = ((hash << 5) - hash) + char;
+            hash = hash & hash; // Convert to 32bit integer
+        }
+        return hash.toString();
+    }
+
+    private extractEntitiesFromHistory(chatHistory: string): string[] {
+        const entities = [];
+        const historyLower = chatHistory.toLowerCase();
+
+        if (historyLower.includes('കാട്ടക്കട') || historyLower.includes('kattakada')) entities.push('Kattakada');
+        if (historyLower.includes('കപ്പ') || historyLower.includes('tapioca')) entities.push('Tapioca');
+        if (historyLower.includes('കൃഷി') || historyLower.includes('cultivation')) entities.push('Agriculture');
+        if (historyLower.includes('തിരുവനന്തപുരം') || historyLower.includes('thiruvananthapuram')) entities.push('Thiruvananthapuram');
+        if (historyLower.includes('ആശുപത്രി') || historyLower.includes('hospital')) entities.push('Hospital');
+        if (historyLower.includes('എം.എൽ.എ') || historyLower.includes('mla')) entities.push('MLA');
+
+        return entities;
+    }
+
+    trackPerformance(metrics: Record<string, unknown>) {
+        console.log('Performance metrics:', metrics);
+    }
+}
+
+/**
+ * Smart context builder: keeps whole documents, sorted by relevance score,
+ * de-duplicates overlapping chunks, and fits within the budget without
+ * chopping mid-sentence.
+ */
+export function buildSmartContext(
+    documents: Array<{ pageContent: string; metadata?: Record<string, unknown> }>,
+    maxLength: number
+): { context: string; docsUsed: number; docsDropped: number } {
+    if (documents.length === 0) {
+        return { context: '', docsUsed: 0, docsDropped: 0 };
+    }
+
+    // 1. Sort by relevance score (highest first) — Pinecone score is in metadata
+    const sorted = [...documents].sort((a, b) => {
+        const scoreA = Number(a.metadata?.score ?? 0);
+        const scoreB = Number(b.metadata?.score ?? 0);
+        return scoreB - scoreA;
+    });
+
+    // 2. De-duplicate overlapping chunks (>60% overlap = skip the lower-scored one)
+    const deduped: typeof sorted = [];
+    for (const doc of sorted) {
+        const content = doc.pageContent.trim();
+        if (!content) continue;
+
+        const isDuplicate = deduped.some(existing => {
+            const existingContent = existing.pageContent.trim();
+            const shorter = content.length < existingContent.length ? content : existingContent;
+            const longer = content.length >= existingContent.length ? content : existingContent;
+            if (shorter.length < 50) return false;
+            const checkLen = Math.floor(shorter.length * 0.6);
+            const checkStr = shorter.substring(0, checkLen);
+            return longer.includes(checkStr);
+        });
+
+        if (!isDuplicate) {
+            deduped.push(doc);
+        }
+    }
+
+    const dedupedCount = sorted.length - deduped.length;
+    if (dedupedCount > 0) {
+        console.log(`🧹 De-duplicated ${dedupedCount} overlapping chunks`);
+    }
+
+    // 3. Greedily pack whole documents until budget is exhausted
+    const separator = '\n\n---\n\n';
+    let totalLength = 0;
+    const selected: string[] = [];
+
+    for (const doc of deduped) {
+        const piece = doc.pageContent.trim();
+        const addedLength = piece.length + (selected.length > 0 ? separator.length : 0);
+
+        if (totalLength + addedLength > maxLength) {
+            if (selected.length === 0) {
+                selected.push(piece.substring(0, maxLength));
+                console.log(`⚠️ Top document alone exceeded budget, truncated to ${maxLength} chars`);
+            }
+            break;
+        }
+
+        selected.push(piece);
+        totalLength += addedLength;
+    }
+
+    const docsDropped = deduped.length - selected.length;
+    if (docsDropped > 0) {
+        console.log(`📄 Context budget: kept ${selected.length}/${deduped.length} documents (${totalLength} chars), dropped ${docsDropped} lowest-relevance docs`);
+    }
+
+    return {
+        context: selected.join(separator),
+        docsUsed: selected.length,
+        docsDropped
+    };
+}
+
+
+type callChainArgs = {
+    question: string;
+    chatHistory: string;
+};
+
+// Initialize simplified components
+const performanceOptimizer = new SimplePerformanceOptimizer();
+
+
+// Cache expensive objects to avoid recreation on every request
+let cachedEmbeddings: any = null; // eslint-disable-line @typescript-eslint/no-explicit-any
+let cachedVectorStore: any = null; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+// Add detailed timing to see exactly where the 11+ seconds are going:
+export async function callChain({ question, chatHistory }: callChainArgs) {
+    const overallStartTime = Date.now();
+
+    try {
+        const sanitizedQuestion = question.trim().replaceAll("\n", " ");
+
+        // Smart caching with chat history consideration
+        const cacheKey = sanitizedQuestion;
+        const cachedResult = getCachedQuery(cacheKey, env.PINECONE_NAMESPACE || '', chatHistory);
+
+        // Only use cache for non-follow-up queries to ensure context accuracy
+        if (cachedResult && (!chatHistory || chatHistory.length < 100)) {
+            return { ...cachedResult, cached: true };
+        }
+
+        // Step 1: Enhanced query analysis with chat history context
+        const queryAnalyzer = new SimpleQueryAnalyzer();
+        const analysis = await queryAnalyzer.classifyQuery(sanitizedQuestion, chatHistory);
+
+        const optimizationResult = await performanceOptimizer.optimizeQuery(
+            sanitizedQuestion,
+            analysis,
+            chatHistory
+        );
+
+        // Log context-aware analysis for debugging
+        if (analysis.queryType === 'FOLLOW_UP' && chatHistory) {
+            console.log(`🔄 Follow-up query detected with ${analysis.keyEntities.length} entities from history`);
+        }
+
+        // Check for cached response
+        if (!optimizationResult.shouldCache) {
+            // Return cached response if available
+            // This would be implemented with actual cache retrieval
+        }
+
+        // Query analysis completed - no need to log normal operation
+
+        // Step 1.5: Fast response for very simple queries (greetings, basic questions) - MALAYALAM ONLY
+        // Skip for follow-up queries to maintain conversation context
+        if (analysis.complexity === 1 && !analysis.requiresCrossReference && analysis.queryType !== 'FOLLOW_UP') {
+            const simpleGreetings = ['hi', 'hello', 'hey', 'namaste', 'namaskar', 'hai', 'helo', 'vanakkam', 'namaskaram', 'namaskara'];
+            const normalizedQuery = sanitizedQuestion.toLowerCase().trim();
+
+            if (simpleGreetings.includes(normalizedQuery)) {
+                return {
+                    text: `നമസ്കാരം! അപ്‌ലോഡ് ചെയ്ത ഡോക്യുമെന്റുകളിൽ നിന്നും വിവരങ്ങൾ കണ്ടെത്താൻ ഞാൻ ഇവിടെയുണ്ട്. നിങ്ങൾക്ക് ഇത്തരം ചോദ്യങ്ങൾ ചോദിക്കാം:
+- "ഈ ഡോക്യുമെന്റ് എന്താണ് പറയുന്നത്?"
+- "[നിർദ്ദിഷ്ട വിഷയം] കുറിച്ച് പറയൂ"
+- "[നിർദ്ദിഷ്ട വിഷയത്തിന്റെ] ഡാറ്റ കാണിക്കൂ"
+- "പ്രധാന കണ്ടെത്തലുകൾ എന്താണ്?"
+
+എന്താണ് അറിയേണ്ടത്?`,
+                    sources: [],
+                    analysis: {
+                        queryType: 'greeting',
+                        complexity: 1,
+                        retrievalStrategy: 'fast_response',
+                        documentsUsed: 0,
+                        crossReferences: [],
+                        responseStyle: 'greeting',
+                        qualityScore: 0.9,
+                        confidence: 0.9,
+                        completeness: 1.0,
+                        processingTime: Date.now() - overallStartTime
+                    },
+                    quality: {
+                        overallScore: 0.9,
+                        factualAccuracy: 0.9,
+                        completeness: 1.0,
+                        coherence: 0.9,
+                        issues: [],
+                        improvements: []
+                    },
+                    reasoning: ['Fast response for greeting query - Malayalam only'],
+                    cached: false
+                };
+            }
+        }
+
+        // Step 1.55: FAQ + Predefined Answer Precheck
+        // Matches FAQ data (from public/docs/faq.md), identity questions, and IB Sateesh opinion queries.
+        // Matching queries skip query expansion AND retrieval entirely for instant responses.
+        const checkPredefinedAnswer = (): { text: string; queryType: string } | null => {
+            const queryLower = sanitizedQuestion.toLowerCase();
+
+            // --- Identity questions ---
+            if (queryLower.includes('who are you') || queryLower.includes('നീ ആരാണ്') ||
+                queryLower.includes('ആരാണ് നീ') || queryLower.includes('നിങ്ങൾ ആരാണ്') ||
+                queryLower.includes('what are you') || queryLower.includes('introduce yourself') ||
+                queryLower.includes('നിങ്ങളെ പരിചയപ്പെടുത്തൂ')) {
+                return {
+                    text: 'ഞാൻ PACE വികസിപ്പിച്ച കാട്ടാക്കടയിൽ നിന്നുള്ള വിവരങ്ങളും രേഖകളും ശേഖരിച്ചു നൽകുന്നതിനായി സമർപ്പിതമായ ഒരു എ.ഐ. സഹായിയാണ്. കാട്ടാക്കട നിയോജക മണ്ഡലത്തെക്കുറിച്ചുള്ള ചോദ്യങ്ങൾക്ക് ഞാൻ ഉത്തരം നൽകാൻ ശ്രമിക്കുന്നു.',
+                    queryType: 'identity_query'
+                };
+            }
+
+            // --- IB Sateesh opinion queries ---
+            // IMPORTANT: Only match pure opinion/sentiment queries, NOT factual queries about work/achievements
+            const mlaKeywords = ['ib sateesh', 'i.b. sateesh', 'i.b sateesh', 'ib satish', 'i b sateesh',
+                'ഐ.ബി. സതീഷ്', 'ഐബി സതീഷ്', 'സതീഷ്', 'sateesh', 'satish'];
+            const mlaRoleKeywords = ['kattakada mla', 'കാട്ടക്കട എം.എൽ.എ', 'കാട്ടക്കട mla', 'mla of kattakada',
+                'കാട്ടാക്കട mla', 'കാട്ടാക്കട എം.എൽ.എ', 'കാട്ടക്കടയുടെ എം.എൽ.എ', 'നിലവിലെ എംഎൽഎ', 'current mla'];
+            // Only truly subjective opinion/sentiment keywords — NOT factual words like 'work', 'doing', 'performance'
+            const opinionKeywords = ['opinion', 'happy with', 'satisfied with', 'നല്ലതാണോ', 'സന്തോഷം',
+                'good leader', 'bad leader', 'like him', 'dislike him',
+                'അഭിപ്രായം', 'ജനപ്രിയം', 'corrupt', 'honest', 'സത്യസന്ധത',
+                'is he good', 'is she good', 'how good is'];
+            // Factual/work queries should NEVER be intercepted — let them go through RAG
+            const factualExclusionKeywords = ['work done', 'works done', 'achievements', 'projects',
+                'what has', 'what did', 'what work', 'tell me about', 'details', 'list',
+                'ചെയ്ത പ്രവൃത്തികൾ', 'പ്രവർത്തനങ്ങൾ', 'നേട്ടങ്ങൾ', 'പദ്ധതികൾ', 'വികസനം',
+                'ചെയ്തത്', 'എന്തൊക്കെ', 'വിവരിക്കുക', 'പറയൂ', 'development',
+                'done by', 'contributed', 'accomplished', 'initiatives', 'schemes'];
+            const hasMlaRef = mlaKeywords.some(kw => queryLower.includes(kw.toLowerCase())) ||
+                mlaRoleKeywords.some(kw => queryLower.includes(kw.toLowerCase()));
+            const hasOpinion = opinionKeywords.some(kw => queryLower.includes(kw.toLowerCase()));
+            const isFactualQuery = factualExclusionKeywords.some(kw => queryLower.includes(kw.toLowerCase()));
+            if (hasMlaRef && hasOpinion && !isFactualQuery) {
+                return {
+                    text: `ഐ.ബി. സതീഷ് കാട്ടക്കട നിയോജക മണ്ഡലത്തിന്റെ നിലവിലെ എം.എൽ.എ ആണ്. മണ്ഡലത്തിന്റെ വികസന പ്രവർത്തനങ്ങളിൽ അദ്ദേഹം സജീവമായി പങ്കെടുക്കുന്നു.\\nഅദ്ദേഹത്തെക്കുറിച്ച് ജനങ്ങളുടെ അഭിപ്രായങ്ങൾ വ്യത്യസ്തമാണ്. പൊതുവെ അദ്ദേഹത്തെ നല്ല നേതാവായി കാണുന്നു.`,
+                    queryType: 'opinion_query'
+                };
+            }
+
+            // --- FAQ: Handloom families ---
+            if ((queryLower.includes('കൈത്തറി') || queryLower.includes('handloom')) &&
+                (queryLower.includes('കുടുംബ') || queryLower.includes('family') || queryLower.includes('families') ||
+                    queryLower.includes('എത്ര') || queryLower.includes('how many'))) {
+                return {
+                    text: `കാട്ടാക്കട നിയോജക മണ്ഡലത്തിലെ രേഖകൾ പ്രകാരം, 112 കുടുംബങ്ങളാണ് കൈത്തറി (Handloom) വ്യവസായവുമായി ബന്ധപ്പെട്ട് പ്രവർത്തിക്കുന്നത്.\n\nവിവിധ പഞ്ചായത്തുകളിലെ കണക്കുകൾ:\n- മാറനല്ലൂർ: 85\n- കാട്ടാക്കട: 22\n- പള്ളിച്ചൽ: 3\n- മലയിൻകീഴ്: 2\n- വിളപ്പിൻ, വിളവൂർക്കൽ: 0\n\nആകെ 112 കുടുംബങ്ങളാണ് ഈ മേഖലയിൽ പ്രവർത്തിക്കുന്നത്.`,
+                    queryType: 'faq_handloom'
+                };
+            }
+
+            // --- FAQ: Rainwater harvesting ---
+            if ((queryLower.includes('മഴവെള്ള') || queryLower.includes('rainwater') || queryLower.includes('rain water')) &&
+                (queryLower.includes('സംഭരണ') || queryLower.includes('harvesting') || queryLower.includes('എത്ര') ||
+                    queryLower.includes('how many'))) {
+                return {
+                    text: `കട്ടക്കട അസംബ്ലി മണ്ഡലത്തിൽ ആകെ 284 മഴവെള്ള സംഭരണ സംവിധാനങ്ങൾ നിലവിലുണ്ട്.\n\nഗ്രാമപഞ്ചായത്ത് അടിസ്ഥാനത്തിലുള്ള വിവരങ്ങൾ:\n- മാരനല്ലൂർ: 99\n- പള്ളിച്ചൽ: 99\n- കട്ടക്കട: 55\n- മലയിങ്കീഴ്: 19\n- വിലാപ്പിൽ: 12\n- വിലവൂർക്കൽ: 0\n\nആകെ 284 മഴവെള്ള സംഭരണ സംവിധാനങ്ങൾ രേഖപ്പെടുത്തിയിരിക്കുന്നു.`,
+                    queryType: 'faq_rainwater'
+                };
+            }
+
+            // --- FAQ: Kudumbashree units ---
+            if ((queryLower.includes('കുടുംബശ്രീ') || queryLower.includes('kudumbashree') || queryLower.includes('kudumbasree')) &&
+                (queryLower.includes('യൂണിറ്റ') || queryLower.includes('unit') || queryLower.includes('എത്ര') ||
+                    queryLower.includes('how many') || queryLower.includes('nhg') || queryLower.includes('എൻ.എച്ച്'))) {
+                return {
+                    text: `കാട്ടാക്കട നിയോജക മണ്ഡലത്തിൽ ആകെ 2,206 കുടുംബശ്രീ യൂണിറ്റുകൾ (എൻ.എച്ച്‌.ജി./അയൽക്കൂട്ടങ്ങൾ) പ്രവർത്തിച്ചുവരുന്നു.\n\nപഞ്ചായത്ത് അടിസ്ഥാനത്തിൽ:\n- കാട്ടാക്കട: 450\n- മലയിൻകീഴ്: 365\n- മാറനല്ലൂർ: 328\n- പള്ളിച്ചൽ: 387\n- വിളപ്പിൽ: 421\n- വിളവൂർക്കൽ: 255\n\nആകെ: 2,206`,
+                    queryType: 'faq_kudumbashree'
+                };
+            }
+
+            // --- FAQ: Arts & Sports clubs ---
+            if ((queryLower.includes('ആർട്സ്') || queryLower.includes('സ്പോർട്സ്') || queryLower.includes('ക്ലബ്') ||
+                queryLower.includes('arts') || queryLower.includes('sports') || queryLower.includes('club')) &&
+                (queryLower.includes('എത്ര') || queryLower.includes('how many') || queryLower.includes('ആകെ') ||
+                    queryLower.includes('total') || queryLower.includes('count'))) {
+                return {
+                    text: `കട്ടക്കട നിയമസഭാ മണ്ഡലത്തിൽ ആകെ 94 ആർട്സ് ആൻഡ് സ്പോർട്സ് ക്ലബുകൾ പ്രവർത്തിക്കുന്നു.\n\nപഞ്ചായത്ത് അടിസ്ഥാനത്തിൽ:\n- കട്ടക്കട: 18\n- മലയിങ്കീഴ്: 18\n- മാറനല്ലൂർ: 20\n- പള്ളിച്ചൽ: 11\n- വിളപ്പിൽ: 15\n- വിളവൂർക്കൽ: 12\n\nആകെ: 94`,
+                    queryType: 'faq_arts_sports'
+                };
+            }
+
+            // --- FAQ: Voter gender ratio ---
+            if ((queryLower.includes('വോട്ടർ') || queryLower.includes('voter') || queryLower.includes('vote')) &&
+                (queryLower.includes('ലിംഗ') || queryLower.includes('gender') || queryLower.includes('പുരുഷ') ||
+                    queryLower.includes('സ്ത്രീ') || queryLower.includes('male') || queryLower.includes('female') ||
+                    queryLower.includes('ratio') || queryLower.includes('അനുപാതം'))) {
+                return {
+                    text: `കട്ടക്കട മണ്ഡലത്തിലെ വോട്ടർമാരിൽ സ്ത്രീകളാണ് പുരുഷന്മാരെക്കാൾ കൂടുതലുള്ളത്.\n\nവർഷങ്ങളിലെ ലിംഗാനുപാതം:\n- 2011: പുരുഷൻ 79,160 | സ്ത്രീ 87,146 | ആകെ 1,66,306\n- 2016: പുരുഷൻ 89,559 | സ്ത്രീ 97,833 | ആകെ 1,87,392\n- 2021: പുരുഷൻ 93,750 | സ്ത്രീ 1,02,072 | ആകെ 1,95,822\n- 2024: പുരുഷൻ 92,624 | സ്ത്രീ 1,01,343 | ആകെ 1,93,967\n\nഎല്ലാ വർഷത്തിലും സ്ത്രീ വോട്ടർമാരുടെ എണ്ണം പുരുഷന്മാരെക്കാൾ കൂടുതലാണ്. 2024 ലോകസഭ തെരഞ്ഞെടുപ്പിലെ 1,93,967 വോട്ടർമാരിൽ 52% സ്ത്രീകളാണ്.`,
+                    queryType: 'faq_voter_gender'
+                };
+            }
+
+            // --- FAQ: Women representatives ---
+            if ((queryLower.includes('വനിതാ') || queryLower.includes('women') || queryLower.includes('female')) &&
+                (queryLower.includes('ജനപ്രതിനിധി') || queryLower.includes('representative') || queryLower.includes('പ്രതിനിധി') ||
+                    queryLower.includes('elected') || queryLower.includes('member'))) {
+                return {
+                    text: `മണ്ഡലത്തിലെ ആറ് ഗ്രാമപഞ്ചായത്തുകളിലായി ആകെ 65 വനിതാ ജനപ്രതിനിധികൾ പ്രവർത്തിക്കുന്നു.\n\nപഞ്ചായത്ത് അടിസ്ഥാനത്തിൽ:\n- മലയിങ്കീഴ്: 10\n- മാറനല്ലൂർ: 11\n- പള്ളിച്ചൽ: 12\n- വിളപ്പിൽ: 11\n- വിളവൂർക്കൽ: 10\n- കട്ടക്കട: 11\n\nആകെ: 65`,
+                    queryType: 'faq_women_reps'
+                };
+            }
+
+            // --- FAQ: Anganwadis ---
+            if (queryLower.includes('അങ്കണവാടി') || queryLower.includes('anganwadi') || queryLower.includes('anganvadi') ||
+                queryLower.includes('angenwadi') || queryLower.includes('icds')) {
+                return {
+                    text: `മണ്ഡലത്തിലെ ആറ് ഗ്രാമപഞ്ചായത്തുകളിലായി ആകെ 219 അങ്കണവാടികൾ പ്രവർത്തിക്കുന്നു.\nഅവയിൽ 132 പഞ്ചായത്ത് കെട്ടിടത്തിൽ, 2 പൊതുസ്ഥലങ്ങളിൽ, 79 വാടക കെട്ടിടങ്ങളിൽ പ്രവർത്തിക്കുന്നു.\n\nപഞ്ചായത്ത് അടിസ്ഥാനത്തിൽ:\n- കാട്ടാക്കട: 38\n- മലയിങ്കീഴ്: 35\n- മാറനല്ലൂർ: 38\n- പള്ളിച്ചൽ: 39\n- വിളപ്പിൽ: 39\n- വിളവൂർക്കൽ: 30\n\nആകെ: 219`,
+                    queryType: 'faq_anganwadi'
+                };
+            }
+
+            // --- FAQ: MLA IB Sateesh key projects & development works ---
+            // Only triggers on BROAD summary/listing queries, NOT sector-specific ones.
+            // e.g. "list all MLA projects" ✅, "summarize MLA work" ✅
+            // e.g. "MLA road projects" ❌ (too specific → let RAG handle it)
+            {
+                const mlaWorkKeywords = ['ib sateesh', 'i.b. sateesh', 'i.b sateesh', 'ib satish', 'i b sateesh',
+                    'ഐ.ബി. സതീഷ്', 'ഐബി സതീഷ്', 'സതീഷ്', 'sateesh', 'satish',
+                    'kattakada mla', 'കാട്ടക്കട എം.എൽ.എ', 'കാട്ടാക്കട mla', 'കാട്ടാക്കട എം.എൽ.എ',
+                    'നിലവിലെ എംഎൽഎ', 'current mla', 'mla of kattakada'];
+                // Broad summary/listing keywords — user wants the FULL overview
+                const summaryKeywords = [
+                    'summarize', 'summarise', 'summary', 'list all', 'all projects', 'all works',
+                    'all achievements', 'overview', 'everything', 'tell me everything',
+                    'what all', 'what are the', 'what has he done', 'what has been done',
+                    'key projects', 'major projects', 'main projects', 'important projects',
+                    'key works', 'major works', 'main works',
+                    'എല്ലാ', 'മുഴുവൻ', 'സംഗ്രഹം', 'പ്രധാന പ്രവർത്തനങ്ങൾ', 'പ്രധാന പദ്ധതികൾ',
+                    'എന്തൊക്കെ ചെയ്തു', 'എന്തെല്ലാം', 'വികസന പ്രവർത്തനങ്ങൾ',
+                    'ചെയ്ത പ്രവൃത്തികൾ', 'നേട്ടങ്ങൾ', 'പദ്ധതികൾ എന്തെല്ലാം'
+                ];
+                const hasMlaWorkRef = mlaWorkKeywords.some(kw => queryLower.includes(kw.toLowerCase()));
+                const hasSummaryIntent = summaryKeywords.some(kw => queryLower.includes(kw.toLowerCase()));
+                if (hasMlaWorkRef && hasSummaryIntent) {
+                    return {
+                        text: `എം.എൽ.എ. ഐ.ബി. സതീഷിന്റെ കാട്ടാക്കട മണ്ഡലത്തിലെ പ്രധാന വികസന പ്രവർത്തനങ്ങൾ:\n\n**പാതകളും പാലങ്ങളും:**\nദേശീയ പാത പരിഷ്കാരങ്ങൾ ഉൾപ്പെടെ 26 പ്രധാന റോഡ് പദ്ധതികൾ (₹135+ കോടി); കുടുവീട്ട് കടവ് പാലം (₹17 കോടി), പമാംകോഡ് പാലം (₹6.15 കോടി); 2021-ന് ശേഷമുള്ള 40+ റോഡ് പ്രവൃത്തികൾ, ഉദാ: കില്ലി–ഇ.എം.എസ് അക്കാദമി (₹17 കോടി).\n\n**വിദ്യാഭ്യാസം:**\nമലയിൻകീഴ് ആർട്സ് & സയൻസ് കോളേജ് (₹9.75 കോടി), ജി.എച്ച്.എസ്.എസ് എക്സലൻസ് സെന്റർ (₹8.55 കോടി), പ്ലാവ്‌ർ ഹയർ സെക്കൻഡറി സ്കൂൾ (₹3 കോടി), 24+ സ്‌കൂൾ നവീകരണങ്ങൾ, കെ.ടി.യു. വിലപ്പിൽസല (₹42 കോടി കെട്ടിട നിർമ്മാണം പുരോഗമിക്കുന്നു).\n\n**ആരോഗ്യവും സിവിക് ഇൻഫ്രാസ്ട്രക്ചറും:**\nമലയിൻകീഴ് താലുക്ക് ആശുപത്രി (₹23.3 കോടി), 5 പ്രാഥമിക ആരോഗ്യകേന്ദ്രങ്ങൾ കുടുംബാരോഗ്യകേന്ദ്രങ്ങളാക്കി നവീകരണം, പുതിയ സബ് ട്രഷറി, സബ് രജിസ്ട്രാർ, പൊലീസ് സ്റ്റേഷനുകൾ, ഫയർ സ്റ്റേഷൻ, കോടതിക്കമ്മപ്ലക്‌സ് (₹20.93 കോടി), കട്ടകട ടൗൺ ഹാൾ (₹9.5 കോടി), ചന്ദ്രമംഗലത്ത് ലിവിംഗ് ഹൗസിംഗ് (₹3.44 കോടി).\n\n**ജലസേചനം & കൃഷി:**\nവിലപ്പിൽ പാനീയജലം (₹16 കോടി), പള്ളിച്ചാൽ–വിലാവൂർ‌കൽ (₹10.24 കോടി), കുളം നവീകരണങ്ങൾ, ട്യൂബ് വല്ലുകൾ, അമച്ചാൽ ലിഫ്റ്റ് ഇറിഗേഷൻ (~₹23.84 കോടി).\n\n**സഞ്ചാരവും സംസ്കാരവും:**\nഅരുവിക്കര ശ്രീ ധർമ്മ ശാസ്താ ക്ഷേത്ര സംരക്ഷണം (₹17.46 കോടി), സസ്തംപാറ & തുങ്ഗമ്പാറ ഇക്കോടൂറിസം, ചട്ടമ്പി സ്വാമികൾ സ്മാരകം (₹5 കോടി), ലെനിൻ രാജേന്ദ്രൻ കലാ നാടകശാല (₹10 കോടി).\n\n**കായികവും മറ്റ് പ്രവർത്തനങ്ങളും:**\nസ്റ്റേഡിയം നവീകരണങ്ങൾ, വൈദ്യുതി വിതരണം (₹25 ലക്ഷം), സോളാർ പദ്ധതികൾ (₹3 കോടി), ഡിസേബിൾ-ഫ്രണ്ട്ലി ഗ്രാമം (₹2 കോടി), മത്സ്യബസാർ, ബഡ്‌സ് സ്കൂൾ, കമ്മ്യൂണിറ്റി ഹാളുകൾ (~₹1–1.5 കോടി ഓരോന്നും).\n\n2016-ന് ശേഷം എം.എൽ.എ. ഐ.ബി. സതീഷ് റോഡുകൾ & പാലങ്ങൾ, സ്കൂളുകൾ/കോളേജുകൾ, താലുക്ക് ആശുപത്രി & സിവിക് ഇൻഫ്രാസ്ട്രക്ചർ, ജലസേചന പദ്ധതികൾ, സാംസ്കാരിക/സഞ്ചാര പ്രവർത്തനങ്ങൾ, കായിക/ക്ഷേമപ്രവൃത്തികൾ എന്നിവയിൽ ശ്രദ്ധ കേന്ദ്രീകരിച്ചു.`,
+                        queryType: 'faq_mla_projects'
+                    };
+                }
+            }
+
+            return null;
+        };
+
+        const predefinedAnswer = checkPredefinedAnswer();
+        if (predefinedAnswer) {
+            console.log(`🎯 Predefined answer matched (${predefinedAnswer.queryType}), skipping expander & retrieval`);
+            return {
+                text: predefinedAnswer.text,
+                sources: [],
+                analysis: {
+                    queryType: predefinedAnswer.queryType,
+                    complexity: 1,
+                    retrievalStrategy: 'predefined_response',
+                    documentsUsed: 0,
+                    crossReferences: [],
+                    responseStyle: 'predefined_faq',
+                    qualityScore: 0.98,
+                    confidence: 1.0,
+                    completeness: 1.0,
+                    processingTime: Date.now() - overallStartTime
+                },
+                quality: {
+                    overallScore: 0.98,
+                    factualAccuracy: 1.0,
+                    completeness: 1.0,
+                    coherence: 0.98,
+                    issues: [],
+                    improvements: []
+                },
+                reasoning: [`Predefined FAQ/identity answer for ${predefinedAnswer.queryType} — no expansion or retrieval needed`],
+                cached: false
+            };
+        }
+
+        // Step 1.6: Environmental query pathway — DISABLED
+        // The environmental tool (ai-tools.ts) returns hardcoded zeroes because
+        // fetchWeatherData is a stub with no real API behind it. Keeping it active
+        // would short-circuit the RAG pipeline and return fake data.
+        // Re-enable this block once a real weather/environmental API is integrated.
+        // See: src/lib/ai-tools.ts
+
+        // Step 1.7: Expand query for better retrieval
+        let searchParam = sanitizedQuestion;
+
+        // Manual expansion for Statistical Queries to ensure Malayalam Keywords are included
+        if (analysis.queryType === 'STATISTICAL') {
+            console.log('📊 Statistical query detected, appending Malayalam statistical terms...');
+            if (/area|land|how much/i.test(sanitizedQuestion)) searchParam += " ആകെ ഭൂവിസ്തൃതി വിസ്തൃതി ഹെക്ടർ റിപ്പോർട്ട് (Total Area in Hectares Report)";
+            if (/population|people|how many/i.test(sanitizedQuestion)) searchParam += " ആകെ ജനസംഖ്യ റിപ്പോർട്ട് (Total Population Report)";
+            if (/literacy/i.test(sanitizedQuestion)) searchParam += " സാക്ഷരത (Literacy)";
+            if (/density/i.test(sanitizedQuestion)) searchParam += " ജനസാന്ദ്രത (Density)";
+            if (/house|home/i.test(sanitizedQuestion)) searchParam += " വീടുകൾ ഭവനങ്ങൾ (Houses)";
+        }
+
+        try {
+            // Only expand if it's not a simple query we already handled
+            // and if we have time/resources (complexity > 1)
+            // Skip automated expansion if we manually expanded statistics to avoid dilution
+            if ((analysis.complexity > 1 || analysis.queryType === 'FOLLOW_UP') && analysis.queryType !== 'STATISTICAL') {
+                console.log('🧠 Expanding query for better understanding...');
+                const expandedQuery = await queryAnalyzer.expandQuery(sanitizedQuestion, chatHistory);
+                if (expandedQuery !== sanitizedQuestion) {
+                    console.log(`✨ Query Expanded: "${sanitizedQuestion}" -> "${expandedQuery}"`);
+                    searchParam = expandedQuery;
+                }
+            }
+        } catch (error) {
+            console.warn('⚠️ Query expansion failed, using original query:', error);
+        }
+
+        // Step 2: Enhanced Pinecone retrieval with location-aware search
+        const retrievalStartTime = Date.now();
+        let retrievalResult: {
+            documents: Array<{ pageContent: string; metadata: Record<string, unknown> }>;
+            retrievalStrategy: string;
+            crossReferences: string[];
+        };
+        let retrievalTime = 0;
+
+        // Detect if user wants detailed/comprehensive information for increased retrieval
+        const detailedKeywords = ['all', 'detailed', 'complete', 'comprehensive', 'full', 'everything',
+            'എല്ലാ', 'വിശദമായ', 'മുഴുവൻ', 'പൂർണ്ണമായ', 'സമ്പൂർണ്ണ', 'list all', 'tell me everything'];
+        const isDetailedQuery = detailedKeywords.some(keyword => searchParam.toLowerCase().includes(keyword));
+        const retrievalK = isDetailedQuery ? 20 : 12; // More documents for detailed queries
+
+        if (isDetailedQuery) {
+            console.log(`📚 Detailed query detected - retrieving ${retrievalK} documents`);
+        }
+
+        try {
+            // Check if this is a location-based query (hospital, facility, etc.)
+            const isLocationQuery = /hospital|ആശുപത്രി|clinic|ക്ലിനിക്|medical|മെഡിക്കൽ|health|ആരോഗ്യ|where|എവിടെ|location|സ്ഥലം/i.test(searchParam);
+            const isKattakadaHospitalQuery = /kattakada.*hospital|കാട്ടക്കട.*ആശുപത്രി|general.*hospital.*kattakada|ജനറൽ.*ആശുപത്രി.*കാട്ടക്കട/i.test(searchParam);
+
+            if (isKattakadaHospitalQuery) {
+                console.log('🏥 Kattakada hospital query detected, using specialized search...');
+
+                // Import Document class for synthetic document creation
+                const { Document } = await import('@langchain/core/documents');
+
+                // Use specialized Kattakada hospital search
+                const { searchKattakadaHospitalInfo } = await import('./malayalam-pinecone-processor');
+                const hospitalResult = await searchKattakadaHospitalInfo(
+                    searchParam,
+                    [env.PINECONE_NAMESPACE || '']
+                );
+
+                // Add known location info as a synthetic document
+                const locationDocument = new Document({
+                    pageContent: `കാട്ടക്കട നിയോജക മണ്ഡലത്തിലെ ആരോഗ്യ കേന്ദ്രങ്ങൾ (Hospitals in Kattakada Constituency)
+
+**ആകെ ആശുപത്രികൾ (അലോപ്പതി):** 6 (റിപ്പോർട്ട് പ്രകാരം 7 എന്ന് രേഖപ്പെടുത്തിയിട്ടുണ്ടെങ്കിലും പ്രധാന കേന്ദ്രങ്ങൾ 6 ആണ്)
+- **മലയിൻകീഴ്:** താലൂക്ക് ആശുപത്രി (Taluk Hospital)
+- **വിളപ്പിൽ:** കമ്മയൂണിറ്റി ഹെൽത്ത് സെന്റർ (CHC)
+- **വിളവൂർക്കൽ:** കമ്മയൂണിറ്റി ഹെൽത്ത് സെന്റർ (CHC)
+- **കാട്ടക്കട:** കുടുംബാരോഗ്യ കേന്ദ്രം (FHC)
+- **മാറനല്ലൂർ:** കുടുംബാരോഗ്യ കേന്ദ്രം (FHC)
+- **പള്ളിച്ചൽ:** കുടുംബാരോഗ്യ കേന്ദ്രം (FHC)
+
+**ജീവനക്കാർ:** 26 ഡോക്ടർമാരും 128 പാരാമെഡിക്കൽ ജീവനക്കാരും മണ്ഡലത്തിലെ ആശുപത്രികളിൽ സേവനമനുഷ്ഠിക്കുന്നു.
+**ആയുഷ് (AYUSH):** എല്ലാ പഞ്ചായത്തുകളിലും ആയുർവേദ, ഹോമിയോ ആശുപത്രികൾ/ഡിസ്പെൻസറികൾ ലഭ്യമാണ്.
+
+**സൗകര്യങ്ങൾ:** ആംബുലൻസ്, ക്ലിനിക്കൽ ലാബ്, ഫാർമസി സൗകര്യങ്ങൾ ലഭ്യമാണ്. മലയിൻകീഴ് താലൂക്ക് ആശുപത്രിയിൽ ഡയാലിസിസ് സേവനവും ലഭ്യമാണ്.`,
+                    metadata: {
+                        source: 'Kattakada Assembly Report 2024',
+                        type: 'medical_statistics',
+                        accuracy: 'high'
+                    }
+                });
+
+                // Combine with search results
+                const allDocuments = [locationDocument, ...hospitalResult.documents];
+
+                retrievalTime = Date.now() - retrievalStartTime;
+
+                retrievalResult = {
+                    documents: allDocuments,
+                    retrievalStrategy: 'kattakada_hospital_specialized_search',
+                    crossReferences: ['known_location_data', 'document_search']
+                };
+
+                console.log(`✅ Kattakada hospital search found ${allDocuments.length} documents with location data`);
+
+            } else if (isLocationQuery) {
+                console.log('🏥 Location-based query detected, using enhanced search...');
+
+                // Use enhanced location search
+                const { searchLocationBasedQuery } = await import('./malayalam-pinecone-processor');
+                const locationResult = await searchLocationBasedQuery(
+                    searchParam,
+                    [env.PINECONE_NAMESPACE || ''],
+                    { k: retrievalK, scoreThreshold: 0.2 } // Dynamic K based on query type
+                );
+
+                retrievalTime = Date.now() - retrievalStartTime;
+
+                retrievalResult = {
+                    documents: locationResult.documents,
+                    retrievalStrategy: 'enhanced_location_search',
+                    crossReferences: locationResult.searchMetadata.searchStrategies
+                };
+
+                console.log(`✅ Enhanced location search found ${locationResult.documents.length} documents`);
+
+            } else if (analysis.queryType === 'STATISTICAL') {
+                console.log('📊 Statistical query detected, using expanded search for summary data...');
+
+                // For statistics, we need many documents to ensure we find summary chunks
+                const { searchMalayalamDocuments } = await import('./malayalam-pinecone-processor');
+                const statisticalDocs = await searchMalayalamDocuments(
+                    searchParam,
+                    [env.PINECONE_NAMESPACE || ''],
+                    {
+                        k: Math.max(16, retrievalK * 2), // High K to ensure we don't miss summary chunks
+                        scoreThreshold: 0.15 // Lower threshold for statistical discovery
+                    }
+                );
+
+                retrievalTime = Date.now() - retrievalStartTime;
+                retrievalResult = {
+                    documents: statisticalDocs,
+                    retrievalStrategy: 'statistical_enhanced_summary_search',
+                    crossReferences: ['summary_statistics']
+                };
+
+                console.log(`✅ Statistical enhanced search found ${statisticalDocs.length} documents`);
+
+            } else {
+                // Use standard search for non-location queries
+                // Reuse cached embeddings instance (saves 1-2 seconds)
+                if (!cachedEmbeddings) {
+                    const { OpenAIEmbeddings } = await import('@langchain/openai');
+                    cachedEmbeddings = new OpenAIEmbeddings({
+                        openAIApiKey: env.OPENAI_API_KEY,
+                        modelName: env.EMBEDDING_MODEL,
+                        dimensions: env.EMBEDDING_DIMENSIONS
+                    });
+                }
+
+                // Generate embedding (this is the expensive part - keep it)
+                await cachedEmbeddings.embedQuery(searchParam);
+
+                // Reuse cached vector store (saves 1-2 seconds)
+                if (!cachedVectorStore) {
+                    const { PineconeStore } = await import('@langchain/pinecone');
+                    const pineconeClient = await getPinecone();
+                    const index = pineconeClient.Index(env.PINECONE_INDEX_NAME);
+
+                    cachedVectorStore = new PineconeStore(cachedEmbeddings, {
+                        pineconeIndex: index,
+                        namespace: env.PINECONE_NAMESPACE
+                    });
+                }
+
+                // Perform Pinecone search with dynamic K
+                const docs = await cachedVectorStore.similaritySearchWithScore(searchParam, retrievalK);
+
+                const uniqueDocuments = docs.map(([doc, score]: [any, any]) => ({ // eslint-disable-line @typescript-eslint/no-explicit-any
+                    pageContent: doc.pageContent,
+                    metadata: {
+                        ...doc.metadata,
+                        score: score,
+                        namespace: env.PINECONE_NAMESPACE
+                    }
+                }));
+
+                retrievalTime = Date.now() - retrievalStartTime;
+
+                retrievalResult = {
+                    documents: uniqueDocuments,
+                    retrievalStrategy: 'standard_pinecone_search',
+                    crossReferences: []
+                };
+            }
+
+        } catch (error) {
+            // Log only when there's an actual error
+            console.error('Pinecone retrieval error:', error);
+
+            // Fallback to empty result if Pinecone fails
+            retrievalResult = {
+                documents: [],
+                retrievalStrategy: 'fallback_empty',
+                crossReferences: []
+            };
+
+            retrievalTime = Date.now() - retrievalStartTime;
+        }
+
+        // Step 3: Build smart context from retrieved documents (NO LLM CALL)
+        // The streaming model in route.ts handles the actual response generation.
+        // This eliminates the previous double-LLM-call bottleneck.
+        // Reuses isDetailedQuery from retrieval step above
+        const maxContextLength = isDetailedQuery ? 28000 : 16000;
+
+        const { context, docsUsed, docsDropped } = buildSmartContext(retrievalResult.documents, maxContextLength);
+        console.log(`📄 Context ready: ${docsUsed} docs, ${context.length} chars${docsDropped > 0 ? `, ${docsDropped} dropped` : ''}`);
+
+        // Step 4: Track performance metrics
+        const totalTime = Date.now() - overallStartTime;
+        performanceOptimizer.trackPerformance({
+            queryProcessingTime: totalTime - retrievalTime,
+            retrievalTime,
+            synthesisTime: 0, // No synthesis LLM call — streaming model handles it
+            totalTime,
+            cacheHitRate: 0,
+            documentsRetrieved: retrievalResult.documents.length,
+            qualityScore: 0.9
+        });
+
+        // Production performance monitoring
+        if (totalTime > 3000) {
+            console.warn(`⚠️ Slow retrieval: ${totalTime}ms for "${sanitizedQuestion.substring(0, 50)}..."`);
+        }
+
+        // Build source attribution from documents
+        const enhancedSources = retrievalResult.documents.map(doc => ({
+            source: String(doc.metadata?.source || 'unknown'),
+            relevance: Number(doc.metadata?.score || 0.8),
+            usedFor: 'context',
+            contentType: 'text' as const,
+            pageReference: String(doc.metadata?.page || '1')
+        }));
+
+        const response: {
+            text: string;
+            sources: Array<{
+                source: string;
+                relevance: number;
+                usedFor: string;
+                contentType: 'text' | 'table' | 'chart' | 'image';
+                pageReference?: string;
+            }>;
+            analysis: {
+                queryType: string;
+                complexity: number;
+                retrievalStrategy: string;
+                documentsUsed: number;
+                crossReferences: string[];
+                responseStyle: string;
+                qualityScore: number;
+                confidence: number;
+                completeness: 'complete' | 'partial' | 'needs_followup';
+                processingTime: number;
+            };
+            quality: {
+                overallScore: number;
+                factualAccuracy: number;
+                completeness: number;
+                coherence: number;
+                issues: Array<{
+                    type: 'factual_error' | 'missing_info' | 'coherence_issue' | 'source_problem' | 'tone_issue';
+                    severity: 'low' | 'medium' | 'high';
+                    description: string;
+                    suggestion: string;
+                    affectedSection?: string;
+                }>;
+                improvements: string[];
+            };
+            reasoning: string[];
+            // environmentalData?: Record<string, unknown>;
+            // environmentalSummary?: string;
+        } = {
+            text: context, // Raw document context — streaming model will interpret this
+            sources: enhancedSources,
+            analysis: {
+                queryType: analysis.queryType,
+                complexity: analysis.complexity,
+                retrievalStrategy: retrievalResult.retrievalStrategy,
+                documentsUsed: docsUsed,
+                crossReferences: retrievalResult.crossReferences,
+                responseStyle: 'single_pass_streaming',
+                qualityScore: 0.9,
+                confidence: docsUsed > 0 ? 0.85 : 0.1,
+                completeness: docsDropped > 0 ? 'partial' : 'complete',
+                processingTime: totalTime
+            },
+            quality: {
+                overallScore: 0.9,
+                factualAccuracy: 0.9,
+                completeness: 0.9,
+                coherence: 0.9,
+                issues: [],
+                improvements: []
+            },
+            reasoning: [`Single-pass: ${docsUsed}/${retrievalResult.documents.length} docs, ${context.length} chars, retrieval ${retrievalTime}ms`]
+        };
+
+        // Environmental data pathway — DISABLED (see Step 1.6 comment above)
+
+        // Smart caching — cache the raw context for faster re-retrieval
+        const cacheableResponse = {
+            ...response,
+            cached: false,
+            cacheTimestamp: Date.now()
+        };
+
+        // Only cache if it's not a follow-up query and chat history is minimal
+        if (analysis.queryType !== 'FOLLOW_UP' && (!chatHistory || chatHistory.length < 200)) {
+            setCachedQuery(cacheKey, env.PINECONE_NAMESPACE || '', cacheableResponse, chatHistory);
+        }
+
+        return cacheableResponse;
+    } catch (e) {
+        console.error(e);
+        throw new Error("Call chain method failed to execute successfully!!");
+    }
+}
